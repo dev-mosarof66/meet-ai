@@ -1,0 +1,22 @@
+# Normalize all text files to LF in the repo; let Git convert on checkout per-OS.
+* text=auto eol=lf
+
+# Force LF for shell/config files even on Windows checkouts
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Dockerfile text eol=lf
+
+# Treat as binary so Git doesn't try to munge them
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.zip binary
+*.gz binary
+*.pdf binary

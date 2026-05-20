@@ -1,0 +1,184 @@
+services:
+  # ==========================================
+  # App Postgres (used when DB_URL points to host=app-db)
+  # Optional — leave commented out / unused if you'd rather hit Neon.
+  # ==========================================
+  app-db:
+    image: postgres:16-alpine
+    container_name: meet-ai-app-db
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-meetai_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-meetai_password}
+      POSTGRES_DB: ${POSTGRES_DB:-meetai_db}
+    ports:
+      - "5433:5432"      # host:container — avoids clashing with any local pg on 5432
+    volumes:
+      - app_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-meetai_user} -d ${POSTGRES_DB:-meetai_db}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ==========================================
+  # Cache & State Service (Redis) — app cache + BullMQ + SSE pub/sub
+  # ==========================================
+  redis:
+    image: redis:7-alpine
+    container_name: meet-ai-redis
+    restart: always
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ==========================================
+  # Judge0 stack (sandboxed code execution)
+  # docs: https://github.com/judge0/judge0
+  # ==========================================
+  judge0-db:
+    image: postgres:16-alpine
+    container_name: meet-ai-judge0-db
+    restart: always
+    environment:
+      POSTGRES_USER: judge0
+      POSTGRES_PASSWORD: judge0
+      POSTGRES_DB: judge0
+    volumes:
+      - judge0_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U judge0"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  judge0-redis:
+    image: redis:7-alpine
+    container_name: meet-ai-judge0-redis
+    restart: always
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - judge0_redis_data:/data
+
+  judge0-server:
+    image: judge0/judge0:1.13.1
+    container_name: meet-ai-judge0-server
+    restart: always
+    ports:
+      - "2358:2358"
+    environment: &judge0-env
+      POSTGRES_HOST: judge0-db
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: judge0
+      POSTGRES_USER: judge0
+      POSTGRES_PASSWORD: judge0
+      REDIS_HOST: judge0-redis
+      REDIS_PORT: 6379
+      RAILS_MAX_THREADS: 10
+      RAILS_SERVER_PROCESSES: 2
+      # Webhook URL Judge0 calls when a submission finishes.
+      # backend service is reachable on the docker network as http://backend:5000
+      CALLBACKS_MAX_TRIES: 3
+      CALLBACKS_TIMEOUT: 5
+    depends_on:
+      judge0-db:
+        condition: service_healthy
+      judge0-redis:
+        condition: service_started
+
+  judge0-workers:
+    image: judge0/judge0:1.13.1
+    container_name: meet-ai-judge0-workers
+    restart: always
+    command: ["./scripts/workers"]
+    privileged: true
+    cgroupns_mode: host
+    cgroup_parent: docker.slice
+    environment: *judge0-env
+    depends_on:
+      judge0-server:
+        condition: service_started
+
+  # ==========================================
+  # Backend Service (Express Node.js)
+  # ==========================================
+  backend:
+    build:
+      context: ./backend
+      target: development
+    container_name: meet-ai-backend
+    command: npm run dev:docker
+    restart: always
+    ports:
+      - "5000:5000"
+    environment:
+      - NODE_ENV=${NODE_ENV:-development}
+      - PORT=${PORT:-5000}
+      # If DB_URL is overridden (e.g. Neon), it will connect to Neon directly instead of local DB
+      - DB_URL=${DB_URL:-postgresql://meetai_user:meetai_password@db:5432/meetai_db}
+      - DB_SSL=${DB_SSL:-false}
+      - RESEND_API_KEY=${RESEND_API_KEY:-re_eS4rDUMW_EDi9LGFz2JMMCvpL66X8Eb7b}
+      - BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET:-pYn8jWvR4mXz2qA6uB9kL1hS3vC5oN7x}
+      - BETTER_AUTH_URL=${BETTER_AUTH_URL:-http://localhost:5000}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-1038772937123-ucd139san5qgdmveap3914c0glkk6jdu.apps.googleusercontent.com}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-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}
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
+      - REDIS_URL=redis://redis:6379
+      # Judge0 (reachable on docker network as judge0-server:2358)
+      - JUDGE0_URL=${JUDGE0_URL:-http://judge0-server:2358}
+      - JUDGE0_AUTH_TOKEN=${JUDGE0_AUTH_TOKEN:-}
+      - JUDGE0_WEBHOOK_BASE=${JUDGE0_WEBHOOK_BASE:-http://backend:5000}
+      - JUDGE0_WEBHOOK_SECRET=${JUDGE0_WEBHOOK_SECRET:-dev-webhook-secret-change-me}
+      - USE_QUEUE=${USE_QUEUE:-true}
+    volumes:
+      # Mount files from host for live hot-reloading
+      - ./backend:/usr/src/app
+      # Anonymous volume so container-native node_modules are not overwritten by host's node_modules
+      - /usr/src/app/node_modules
+    depends_on:
+      redis:
+        condition: service_healthy
+      app-db:
+        condition: service_healthy
+      judge0-server:
+        condition: service_started
+
+  # ==========================================
+  # Frontend Service (Vite React App)
+  # ==========================================
+  frontend:
+    build:
+      context: ./frontend
+      target: development
+    container_name: meet-ai-frontend
+    restart: always
+    ports:
+      - "5173:5173"
+    environment:
+      - VITE_API_URL=${VITE_API_URL:-http://localhost:5000}
+      - CHOKIDAR_USEPOLLING=true
+    volumes:
+      # Mount files from host for live hot-reloading
+      - ./frontend:/usr/src/app
+      # Anonymous volume to protect container-native node_modules
+      - /usr/src/app/node_modules
+    depends_on:
+      - backend
+
+volumes:
+  redis_data:
+  app_db_data:
+  judge0_db_data:
+  judge0_redis_data:
+
+networks:
+  default:
+    driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: 1400
